@@ -30,10 +30,10 @@ IN1WL:  orl P1,#DS18HI
         clr c                   ;3.75us
         call DL52US             ;52.5us
         in a,P1                 ;in at cycle 2,state2, so before sensing 3.75us (1 cycle)+0.75us (1 state)=4.5us
-                                ;total time before 1st sensing is:0.75+3.75+52.5+4.5= 61.5us
+                                ;total time before 1st sensing is:0.75+3.75+52.5+4.5= 61.5us, 0.75us for sensing, 2.25 us after
         mov r6,a                ;3.75us
         in a,P1                 ;second sensing for granted; 4.5us before sensing
-                                ;second sensing occurs at: 3states of 1st IN=2.25+3.75+4.5=10.5us;+61.5=72us
+                                ;second sensing occurs at: 4states of 1st IN=3+3.75+4.5=11.25us;+61.5=72.75us
         xrl a,r6                ;now bit0=0 if both values are the same
         jb0 PRFAIL              ;and if they're different it's obvious error
         mov a,r6                ;if both are the same r6.0 should be 0
@@ -50,7 +50,7 @@ PRFAIL: djnz r4,IN1WL           ;continue initializing attempts
 INBT1W: mov r7,#8
 IN1WLP: anl P1,#DS18LO          ;out @C2S4, 0.75 us after LOW
         orl P1,#DS18HI          ;out @C2S4, so LOW interval lasts exactly 7.5us; 0.75us after 1 also. 7.5+0.75=8.25us after LOW
-        in a,P1                 ;in  @C2S2, since command start 4.5us, sensing @8.25+4.5=12.75us after LOW
+        in a,P1                 ;in  @C2S2, since command start 4.5us, sensing @8.25+4.5=12.75...13.5 us after LOW
         rrc a                   ;CY:=bit from 1Wire
         mov a,r3
         rrc a                   
@@ -65,7 +65,7 @@ OUBT1W: mov r7,#8
 OU1WLP: rrc a                   ;CY:=next bit, starting from LSB;
         anl P1,#DS18LO          ;out @C2S4, 0.75 us after LOW
         jnc OUSKHI              ;if bit was 0, no CY, keep LOW (skip pulling HIGH); 7.5us
-        orl P1,#DS18HI          ;out @C2S4, LOW (if bit=1) totally keeped: 0.75+7.5+4.5=12.75us
+        orl P1,#DS18HI          ;out @C2S4, LOW (if bit=1) totally keeped: 0.75+7.5+3.75+4*0.75=15us
 OUSKHI: call DL52US
         orl P1,#DS18HI          ;no impact if out HIGH, end slot if out LOW
         djnz r7,OU1WLP

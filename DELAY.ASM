@@ -1,11 +1,11 @@
 ;----------------------------
 ;(Nx60) us delay, N stored in r7
 ;----------------------------
-;exact delay time is 2t2c+5Nt2c=60N+15 usec,
+;exact delay time is 8Nt2c+2t2c=60N+15 usec,
 ;or, if we count mov r7,#val too, 60N+22.5 usec.
 Nx60US:                         ;t2c to call
-        call DL52US             ;4*Nt2c
-        djnz r7,Nx60US          ;N*t2c, with previous we have 5Nt2c=N*60usec
+        call DL52US             ;7*Nt2c
+        djnz r7,Nx60US          ;N*t2c, with previous we have 8Nt2c=N*60usec
         ret                     ;t2c
 
 ;-----------------------------
