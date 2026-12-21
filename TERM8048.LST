@@ -1,0 +1,692 @@
+asm48 TERM8048.ASM
+
+
+
+ISIS-II MCS-48/UPI-41 MACRO ASSEMBLER, V4.2              PAGE    1
+
+
+  LOC  OBJ         LINE        SOURCE STATEMENT
+
+                      1 $NOPAGING
+                      2 $MACROFILE
+                      3 ;8048 thermometer using DS18B20 sensor and HD44780-based LCD
+                      4 ;main file
+                      5 ;Written for Intel ASM48
+                      6 ;unfortunately this assembler doesn't support linking
+                      7 ;so, only including:
+                      8 ;uses BINBCD, LCDSFT, 1WIRE, ARRAY, CRC8
+                      9 ;L.Yadrennikov 2019,2023. CRC8 based on Tronix code
+                     10 
+                     11 ;4MHz - every single-byte command takes 15/4=3.75usec, double-byte 7.5usec
+                     12 
+                     13 ;pin 25 (extender strobe) - CLK of sft.reg for HD44780 LCD
+                     14 ;pin 22 (P2.1) - DATA of named sft.reg
+                     15 ;pin 27 (P1.0) - data pin of DS18B20
+                     16 
+                     17 ;F0: data (0) / command (1) send to LCD in ARROUT,SENDI/SENDD
+                     18 ;F1: LCD (0) / 1Wire (1) string send in ARROUT
+                     19 ;       defaults are 0's
+                     20 
+                     21 ;R5 is an user-flag register
+                     22 ;       bit 0: ROM (0) / RAM (1) reading for ARROUT, default 0
+                     23 ;       bit 1: 2-digit (0) / 3-digit (1) temperature received
+                     24 ;       bit 2: 1 if it's array call (for SENDD/SENDI)
+                     25 
+  0000               26 P8748   EQU     0                ;0 or 1, changes some code if internal memory is used
+  0001               27 CRCDISP EQU     1                ;0 or 1, print CRC error counter or don't
+                     28 
+  0021               29 MSBCD   EQU     21h              ;addr of ASCII temperathure value at RAM
+  0030               30 SCRACH  EQU     30h              ;addr of DS18B20's scratchpad copy at RAM
+                     31 
+                     32 ABITST  MACRO bit                ;acc bit set
+ -                   33         orl a,#1 SHL bit
+                     34         endm
+                     35 
+                     36 ABITCL  MACRO bit                ;acc bit clr
+ -                   37         anl a,#NOT(1 SHL bit)
+                     38         endm
+                     39 
+                     40 RBITST  MACRO reg,bit            ;reg bit set
+ -                   41         xch a,reg
+ -                   42         abitst bit
+ -                   43         xch a,reg
+                     44         endm
+                     45 
+                     46 RBITCL  MACRO reg,bit            ;reg bit clr
+ -                   47         xch a,reg
+ -                   48         abitcl bit
+ -                   49         xch a,reg
+                     50         endm
+                     51 
+                     52 PBITST  MACRO port,bit           ;port bit set
+ -                   53         orl port,#1 SHL bit
+                     54         endm
+                     55 
+                     56 PBITCL  MACRO port,bit           ;port bit clr
+ -                   57         anl port,#NOT(1 SHL bit)
+                     58         endm
+                     59 
+                     60 
+                     61 CMD2DS  MACRO cmd2               ;init,skip ROM,send command to DS18B20
+ -                   62            call INIT1W
+ -                   63            IRP cmd, <0CCh,cmd2>
+ -                   64               mov a,#cmd
+ -                   65               call OUBT1W
+ -                   66            endm
+                     67         endm
+                     68 
+                     69 PRN23   MACRO                    ;print 2 or 3 decoded BCD bytes, addr in r0, len. for 3 bytes i
+                        n r4
+                     70 LOCAL TREDGT
+ -                   71         xch a,r5                 ;2 or 3 digits?
+ -                   72         jb1 TREDGT               ;jump if 3
+ -                   73         dec r4
+ -                   74 TREDGT: abitst 0                 ;RAM
+ -                   75         xch a,r5                 ;save flags
+ -                   76         call ARRLOOP
+                     77         endm
+                     78 
+                     79 IF CRCDISP
+  0000 27            80         clr a
+  0001 B818          81         mov r0,#018h
+  0003 A0            82         mov @r0,a                ;init CRC err cnt
+                     83 ENDIF
+  0004 3452          84         call INITLCD
+  0006 14C5          85         call DEGPRG
+  0008 3400          86 SENLOP: call INIT1W
+  000A E6BD          87         jnc NOSENS
+  000C B8C6          88         mov r0,#LOW WRSEQ        ;write-to-scratchpad command sequence (set 10-bit resolution)
+  000E BC05          89         mov r4,#5                ;its length
+  0010 B5            90         cpl f1
+  0011 34A4          91         call ARRLOOP             ;send sequence to DS18B20
+                     92         cmd2ds 044h              ;convert T command
+  0013 3400          93+           call INIT1W
+                     94+           IRP cmd, <0CCh,044h>
+ -                   95+              mov a,#cmd
+ -                   96+              call OUBT1W
+                     97+           endm
+  0015 23CC          98+              mov a,#0CCh
+  0017 3431          99+              call OUBT1W
+  0019 2344         100+              mov a,#044h
+  001B 3431         101+              call OUBT1W
+  001D 3421         102 CNVDLY: call INBT1W
+  001F 37           103         cpl a
+  0020 F21D         104         jb7 CNVDLY               ;when conversion is finished, DS18B20 outputs 1
+                    105 RDTEMP: cmd2ds 0BEh              ;read scratchpad command
+  0022 3400         106+           call INIT1W
+                    107+           IRP cmd, <0CCh,0BEh>
+ -                  108+              mov a,#cmd
+ -                  109+              call OUBT1W
+                    110+           endm
+  0024 23CC         111+              mov a,#0CCh
+  0026 3431         112+              call OUBT1W
+  0028 23BE         113+              mov a,#0BEh
+  002A 3431         114+              call OUBT1W
+  002C B830         115         mov r0,#SCRACH           ;start addr to receive scratchpad
+  002E B5           116         cpl f1                   ;set 1-wire array exchange
+  002F 95           117         cpl f0                   ;set reading
+  0030 BC09         118         mov r4,#9                ;scratchpad length
+  0032 34A4         119         call ARRLOOP             ;read scratchpad
+  0034 34CB         120         call CRC8DS              ;calculate CRC
+                    121 IF CRCDISP
+  0036 96D2         122         jnz ERRCRC               ;inc CRC err cnt and re-read scratchpad if CRC error
+                    123 ELSE
+                    124         jnz RDTEMP               ;re-read scratchpad if CRC error
+                    125 ENDIF
+  0038 B931         126         mov r1,#SCRACH+1
+  003A F1           127         mov a,@r1                ;acc:=therm.MSB
+  003B C9           128         dec r1                   ;@r1:=therm.LSB
+                    129 
+                    130 ;acc:=MSB,@R1:=LSB. Let's shift this pair 4 times
+  003C BF04         131         mov r7,#4                ;4 times
+  003E 67           132 SFTRM:  rrc a                    ;shift MSB
+  003F 21           133         xch a,@r1                ;acc:=LSB to shift, @R1:=shifted MSB   
+  0040 67           134         rrc a                    ;shift MSB
+  0041 21           135         xch a,@r1                ;acc:=shifted MSB, @R1:=shifted LSB,CY:=ex-MSB.bit0 
+  0042 EF3E         136         djnz r7,SFTRM
+                    137 ;now acc (bits 7-0): 2^-2, 2^-3, 2^-4, undef, S,S,S,S; @R1:=S,therm(2^6..2^0); CY=2^-1
+  0044 67           138         rrc a                    ;acc:=2^-1 2^-2 2^-3 2^-4 undef S S S, CY=S
+                    139 ;sign processing
+  0045 AC           140         mov r4,a                 ;save sign&fracs for later
+  0046 5302         141         anl a,#10b               ;acc=0 if "+" or 2 if "-"
+  0048 BB2B         142         mov r3,#'+'
+  004A 6B           143         add a,r3                 ;now a:=ASCII "+" or "-", since ASCII "-":= ASCII "+" + 2
+  004B B820         144         mov r0,#MSBCD-1
+  004D A0           145         mov @r0,a                ;store sign in RAM array to display
+  004E FC           146         mov a,r4                 ;restore sign&fracs
+  004F 21           147         xch a,@r1                ;acc:=therm,@r1:=sign&fracs
+  0050 F254         148         jb7 MINUS                ;check sign
+  0052 045D         149         jmp PRNTRM
+                    150 ;process negative themperature
+  0054 37           151 MINUS:  cpl a
+  0055 AB           152         mov r3,a                 ;save temp for later
+  0056 F1           153         mov a,@r1                ;frac byte
+  0057 37           154         cpl a
+  0058 0310         155         add a,#10h               ;convert frac byte, CY:=if need to incr integer part
+  005A A1           156         mov @r1,a                ;save frac
+  005B 27           157         clr a
+  005C 7B           158         addc a,r3                ;+1 to saved temp depending on carry from fracture
+                    159 ;BINBCD 
+  005D AB           160 PRNTRM: mov r3,a                 ;save temp for later
+  005E B822         161         mov r0,#MSBCD+1          ;second byte addr for BINASCI
+  0060 14D7         162         call BINASCI             ;now @21H and 22H of RAM is BCD of temperature; R5.1=1 means 3-
+                        digit (@23H too)
+                    163 ;fractures processing
+  0062 F1           164         mov a,@r1
+  0063 47           165         swap a
+  0064 77           166         rr a
+  0065 77           167         rr a                     ;acc:=0 0 undef S S 2^-1 2^-2
+  0066 5303         168         anl a,#3
+  0068 326D         169         jb1 FRMLCD
+  006A C67B         170         jz NOFRAC
+  006C 07           171         dec a                    ;here we if 0001 (1/4), LCD code of 1/4 is F0h, so, correct
+  006D 43F0         172 FRMLCD: orl a,#0F0h              ;form LCD code for fractures
+  006F B824         173         mov r0,#MSBCD+3
+  0071 2D           174         xch a,r5
+  0072 3275         175         jb1 LESS99
+  0074 C8           176         dec r0
+  0075 2D           177 LESS99: xch a,r5
+  0076 A0           178         mov @r0,a                ;store fracture
+  0077 BC05         179         mov r4,#5                ;worst-case length with fractures 
+  0079 0485         180         jmp PRNTMP
+                    181 ;output
+  007B BC04         182 NOFRAC: mov r4,#4
+  007D FB           183         mov a,r3                 ;restore temp
+  007E 9685         184         jnz PRNTMP               ;is integer part=0 too?
+  0080 B820         185         mov r0,#MSBCD-1
+  0082 2320         186         mov a,#' '
+  0084 A0           187         mov @r0,a                ;eliminate sign if both int and frac parts are 0
+  0085 2301         188 PRNTMP: mov a,#1
+  0087 3477         189         call SENDI               ;clear display
+  0089 B820         190         mov r0,#MSBCD-1
+                    191         prn23                    ;print sign, 2 or 3 digits of temperature and fracture (if pres
+                        ent)
+  008B 2D           192+        xch a,r5                 ;2 or 3 digits?
+  008C 328F         193+        jb1 ??0001               ;jump if 3
+  008E CC           194+        dec r4
+                    195+??0001: abitst 0                 ;RAM
+  008F 4301         196+        orl a,#1 SHL 0
+  0091 2D           197+        xch a,r5                 ;save flags
+  0092 34A4         198+        call ARRLOOP
+  0094 27           199         clr a
+  0095 3478         200         call SENDD               ;print degree symbol
+                    201 IF CRCDISP
+  0097 23C0         202         mov a,#11000000b
+  0099 3477         203         call SENDI               ;set DDRAM to 40h (line2)
+  009B B8E8         204         mov r0,#LOW ERRSTR
+  009D BC05         205         mov r4,#5                ;5 chars
+  009F BD00         206         mov r5,#0
+  00A1 34A4         207         call ARRLOOP             ;print 'Err: ' string
+  00A3 B818         208         mov r0,#18h
+  00A5 F0           209         mov a,@r0                ;get CRC error counter
+  00A6 B83E         210         mov r0,#3Eh
+  00A8 14D7         211         call BINASCI             ;make CRC error counter ASCII decimal from 3Dh
+  00AA BC03         212         mov r4,#3                ;max BCD length
+  00AC B83D         213         mov r0,#3Dh              ;CRC cntr addr (if 3-digit, will not saved after BINASCI)
+                    214         prn23                    ;print CRC counter
+  00AE 2D           215+        xch a,r5                 ;2 or 3 digits?
+  00AF 32B2         216+        jb1 ??0002               ;jump if 3
+  00B1 CC           217+        dec r4
+                    218+??0002: abitst 0                 ;RAM
+  00B2 4301         219+        orl a,#1 SHL 0
+  00B4 2D           220+        xch a,r5                 ;save flags
+  00B5 34A4         221+        call ARRLOOP
+                    222 ENDIF
+                    223 
+  00B7 2380         224 SENPRE: mov a,#80h
+  00B9 3477         225         call SENDI               ;set DDRAM to 0h (line1)
+  00BB 0408         226         jmp SENLOP
+                    227 ;        mov a,#11000000b
+                    228 ;        call SENDI              ;set DDRAM to 40h (line2)
+                    229 
+                    230 
+  00BD BD00         231 NOSENS: mov r5,#0
+  00BF B8E0         232         mov r0,#LOW NOSTR       ;not necessary if NOSTR is next to INITSEQ
+  00C1 34A2         233         call ARROUT             ;print 'NoSensor' (8 bytes)
+  00C3 04B7         234         jmp SENPRE
+                    235 
+                    236 ;program degree character
+  00C5 2340         237 DEGPRG: mov a,#40h
+  00C7 3477         238         call SENDI              ;set CGRAM addr:=0
+  00C9 B8ED         239         mov r0,#LOW DEGCHR      ;degree symbol bitmap
+  00CB 34A2         240         call ARROUT
+  00CD 2380         241         mov a,#80h
+  00CF 3477         242         call SENDI              ;set DDRAM to 0h (line1)
+  00D1 83           243         ret
+                    244 
+                    245 IF CRCDISP
+  00D2 D5           246 ERRCRC: sel rb1
+  00D3 18           247         inc r0                  ;inc CRC err cnt
+  00D4 C5           248         sel rb0
+  00D5 0422         249         jmp RDTEMP              ;re-read temp
+                    250 ENDIF
+                    251 
+                    252 ;blank lines between INCLUDEs are mandatory for INTEL ASM48
+                    253 IF CRCDISP
+                    254 
+                    255 $INCLUDE (BINBCD.ASM)
+                  = 256 ;---------------
+                  = 257 ;BINASCI
+                  = 258 ;---------------
+                  = 259 ;Conversion of 8-bit unsigned binary in Acc
+                  = 260 ;(if CRCDISP=1) or 7-bit (if CRCDISP=0)
+                  = 261 ;to BCD ASCII codes @r0-1 and @r0,
+                  = 262 ;and if >99 - in @r0+1 too (3-digit).
+                  = 263 ;If 3-digit, bit 1 @R5 set to 1
+                  = 264 
+                  = 265 ;L.Yadrennikov 03,08.2023,12.2026
+                  = 266 
+                  = 267 
+                  = 268 BINASCI:
+  00D7 0300       = 269         add a,#0                 ;clear both C and Auxilary C (important!)
+                  = 270         rbitcl r5,1              ;clear 3-digit flag
+  00D9 2D         = 271+        xch a,r5
+                  = 272+        abitcl 1
+  00DA 53FD       = 273+        anl a,#NOT(1 SHL 1)
+  00DC 2D         = 274+        xch a,r5
+  00DD C6E7       = 275         jz BCDZER                ;zeros are incorrectly processed by DJNZ, so, skip
+                  = 276 ;convert to packed BCD in Acc
+  00DF AF         = 277         mov r7,a
+  00E0 27         = 278         clr a
+  00E1 17         = 279 BCDLOP: inc a
+  00E2 57         = 280         da a
+  00E3 F6EE       = 281         jc OVER99                ;DAA returns carry if operand was 9Ah, converted to 00 + CY
+  00E5 EFE1       = 282 BCDLO1: djnz r7,BCDLOP
+                  = 283 ;unpack and form ASCII
+  00E7 B033       = 284 BCDZER: mov @r0,#'0'+3h
+  00E9 30         = 285         xchd a,@r0               ;write LSD (ones), now Acc:="MSD 3"
+  00EA 47         = 286         swap a                   ;now Acc:="3 MSD",i.e. MSD in ASCII
+  00EB C8         = 287         dec r0
+  00EC A0         = 288         mov @r0,a                ;write tens
+  00ED 83         = 289         ret
+                  = 290 
+  00EE C8         = 291 OVER99: dec r0
+  00EF 2D         = 292         xch a,r5
+                  = 293 IF CRCDISP
+  00F0 32FC       = 294         jb1 OVR199
+                  = 295 ENDIF
+  00F2 B031       = 296         mov @r0,#'1'             ;hundreds
+                  = 297         abitst 1                 ;set 3-digit flag
+  00F4 4302       = 298+        orl a,#1 SHL 1
+  00F6 2D         = 299 OVRCOM: xch a,r5
+  00F7 18         = 300         inc r0
+  00F8 18         = 301         inc r0                   ;change ones' address if >99
+  00F9 97         = 302         clr c                    ;to prevent incorrect DAA work at the rest of loop
+  00FA 04E5       = 303         jmp BCDLO1
+                  = 304 
+                  = 305 IF CRCDISP
+  00FC C8         = 306 OVR199: dec r0
+  00FD 10         = 307         inc @r0                  ;'2' in hundreds
+  00FE 04F6       = 308         jmp OVRCOM
+                  = 309 ENDIF
+                  = 310 
+                  = 311 $NOLIST
+                    412 
+org    0100              413 org     100h
+                    414 
+                    415 $INCLUDE (1WIRE.ASM)
+                  = 416 ;1WIRE - interface from 8048 to DS18B20 thermal sensor (1-Wire bus)
+                  = 417 ;L.Yadrennikov, 02-03.2023
+                  = 418 
+                  = 419 ;4MHz - every single-byte command takes 15/4=3.75usec, double-byte 7.5usec
+                  = 420 
+                  = 421 ;pin 27 - P1.0 - data pin of DS18B20
+                  = 422 
+                  = 423 ;R5 is a user-flag register
+                  = 424 
+  00FE            = 425 DS18LO    EQU   11111110b
+  0001            = 426 DS18HI    EQU   1
+                  = 427 
+                  = 428 INIT1W:
+                  = 429 ;initialise sensor, get presence pulse
+                  = 430 ;on return,
+                  = 431 ;CY=0 means NO presence pulse
+                  = 432 ;CY=1 means PRESENCE pulse
+                  = 433 ;r4,r6,r7,acc are destroyed
+                  = 434 ;    480us min      15...60us    60...240us
+                  = 435 ;__   host        _____________  sensor respond        _______________
+                  = 436 ;  \_____________/ host        \______________________/
+                  = 437 ;granted PRESENSE sensing time after host forced line HIGH is:
+                  = 438 ;from 60us (granted 0) to 75us (min 15us highlevel state+min 60us low sensor state) 
+  0100 BC02       = 439         mov r4,#2               ;amount of attempts to initialize
+  0102 8901       = 440 IN1WL:  orl P1,#DS18HI
+  0104 99FE       = 441         anl P1,#DS18LO
+  0106 BF09       = 442         mov r7,#9
+  0108 3448       = 443         call Nx60US             ;540us
+  010A 8901       = 444         orl P1,#DS18HI          ;out at cycle2,state4. One state left (0.75us)
+  010C 97         = 445         clr c                   ;3.75us
+  010D 344D       = 446         call DL52US             ;52.5us
+  010F 09         = 447         in a,P1                 ;in at cycle 2,state2, so before sensing 3.75us (1 cycle)+0.75us
+                         (1 state)=4.5us
+                  = 448                                 ;total time before 1st sensing is:0.75+3.75+52.5+4.5= 61.5us, 0.
+                        75us for sensing, 2.25 us after
+  0110 AE         = 449         mov r6,a                ;3.75us
+  0111 09         = 450         in a,P1                 ;second sensing for granted; 4.5us before sensing
+                  = 451                                 ;second sensing occurs at: 4states of 1st IN=3+3.75+4.5=11.25us;
+                        +61.5=72.75us
+  0112 DE         = 452         xrl a,r6                ;now bit0=0 if both values are the same
+  0113 121E       = 453         jb0 PRFAIL              ;and if they're different it's obvious error
+  0115 FE         = 454         mov a,r6                ;if both are the same r6.0 should be 0
+  0116 121E       = 455         jb0 PRFAIL
+  0118 BF07       = 456         mov r7,#7
+  011A 3448       = 457         call Nx60US             ;420us delay (t_rst_h min 480us)
+  011C A7         = 458         cpl c
+  011D 83         = 459         ret        
+  011E EC02       = 460 PRFAIL: djnz r4,IN1WL           ;continue initializing attempts
+  0120 83         = 461         ret                     ;exit if no chances
+                  = 462 
+                  = 463 ;in 1 byte from 1-wire bus
+                  = 464 ;Acc:=R3:=byte from 1Wire
+  0121 BF08       = 465 INBT1W: mov r7,#8
+  0123 99FE       = 466 IN1WLP: anl P1,#DS18LO          ;out @C2S4, 0.75 us after LOW
+  0125 8901       = 467         orl P1,#DS18HI          ;out @C2S4, so LOW interval lasts exactly 7.5us; 0.75us after 1 
+                        also. 7.5+0.75=8.25us after LOW
+  0127 09         = 468         in a,P1                 ;in  @C2S2, since command start 4.5us, sensing @8.25+4.5=12.75..
+                        .13.5 us after LOW
+  0128 67         = 469         rrc a                   ;CY:=bit from 1Wire
+  0129 FB         = 470         mov a,r3
+  012A 67         = 471         rrc a                   
+  012B AB         = 472         mov r3,a                ;put the next bit from DS18 (CY) to R4
+  012C 344D       = 473         call DL52US
+  012E EF23       = 474         djnz r7,IN1WLP
+  0130 83         = 475         ret
+                  = 476 
+                  = 477 
+                  = 478 ;out 1 byte from Acc to 1Wire bus
+  0131 BF08       = 479 OUBT1W: mov r7,#8
+  0133 67         = 480 OU1WLP: rrc a                   ;CY:=next bit, starting from LSB;
+  0134 99FE       = 481         anl P1,#DS18LO          ;out @C2S4, 0.75 us after LOW
+  0136 E63A       = 482         jnc OUSKHI              ;if bit was 0, no CY, keep LOW (skip pulling HIGH); 7.5us
+  0138 8901       = 483         orl P1,#DS18HI          ;out @C2S4, LOW (if bit=1) totally keeped: 0.75+7.5+3.75+4*0.75=
+                        15us
+  013A 344D       = 484 OUSKHI: call DL52US
+  013C 8901       = 485         orl P1,#DS18HI          ;no impact if out HIGH, end slot if out LOW
+  013E EF33       = 486         djnz r7,OU1WLP
+  0140 93         = 487         retr                    ;return, restore f0 if call was from RDWR1W
+                  = 488 
+                  = 489 ;--------------------
+                  = 490 ;Read (f0=1) or write (f0=0,default) 1-wire byte
+                  = 491 ;--------------------
+                  = 492 ;to call from ARRLOOP
+  0141 95         = 493 RDWR1W: cpl f0
+  0142 B631       = 494         jf0 OUBT1W
+  0144 3421       = 495         call INBT1W
+  0146 A0         = 496         mov @r0,a
+  0147 93         = 497         retr                    ;return,restore f0
+                    498 
+                    499 $INCLUDE (DELAY.ASM)
+                  = 500 ;----------------------------
+                  = 501 ;(Nx60) us delay, N stored in r7
+                  = 502 ;----------------------------
+                  = 503 ;exact delay time is 8Nt2c+2t2c=60N+15 usec,
+                  = 504 ;or, if we count mov r7,#val too, 60N+22.5 usec.
+                  = 505 Nx60US:                         ;t2c to call
+  0148 344D       = 506         call DL52US             ;7*Nt2c
+  014A EF48       = 507         djnz r7,Nx60US          ;N*t2c, with previous we have 8Nt2c=N*60usec
+  014C 83         = 508         ret                     ;t2c
+                  = 509 
+                  = 510 ;-----------------------------
+                  = 511 ;52.5us delay
+                  = 512 ;-----------------------------
+  014D BE04       = 513 DL52US: mov r6,#4               ;delay time is t=t2c(3+x),x=4, t=52.5us
+                  = 514                                 ;see Stashin-Urusov 1990, p.142
+                  = 515                                 ;for 1ms set value 130: t=997.5us;
+                  = 516                                 ;for 1.5ms set value 197
+  014F EE4F       = 517 DELOOP: djnz r6,DELOOP
+  0151 83         = 518         ret
+                    519 
+                    520 ELSE
+                    521 
+                    522 $INCLUDE (1WIRE.ASM)
+                    523 
+                    524 $INCLUDE (DELAY.ASM)
+                    525 
+                    526 org     100h
+                    527 
+                    528 $INCLUDE (BINBCD.ASM)
+                    529 
+                    530 ENDIF
+                    531 
+                    532 $INCLUDE (LCDSFT.ASM)
+                  = 533 ;LCDSFT - interface from 8048 to LCD-shift-register
+                  = 534 
+                  = 535 ;4MHz - every single-byte command takes 15/4=3.75usec, double-byte 7.5usec
+                  = 536 
+                  = 537 ;pin 25 (extender strobe) - CLK of sft.reg
+                  = 538 ;pin 22 (P2.1) - DATA of sft.reg
+                  = 539 ;shifting by rising edge of CLK (0->1)
+                  = 540 ;       this is compartible with data output by MOVD P(4..7) command
+                  = 541 ;strobe to LCD controller (/E) is by falling edge of DI (1->0)
+                  = 542 ;       this is compartible with extenal program memory reading with A8=1
+                  = 543 
+                  = 544 ;F0: data (0) / command (1) send to LCD in ARROUT,SENDI/SENDD
+                  = 545 ;F1: LCD (0) / 1Wire (1) string send in ARROUT
+                  = 546 ;       defaults are 0's
+                  = 547 ;R5 is a user-flag register
+                  = 548 ;       bit 0: ROM (0) / RAM (1) reading for ARROUT, default 0
+                  = 549 ;       bit 1: 2-digit (0) / 3-digit (1) temperature received
+                  = 550 ;       bit 2: 1 if it's array call (for SENDD/SENDI)
+                  = 551 
+                  = 552 ;L.Yadrennikov (13-28).04.2019
+                  = 553 ;based on old routines lcd44780_sftreg.asm for PIC16 (thermometer project)
+                  = 554 
+                  = 555 
+                  = 556 ;----------------
+                  = 557 ;LCD initialisation
+                  = 558 ;----------------
+                  = 559 INITLCD:
+  0152 BFFA       = 560         mov r7,#250d
+  0154 3448       = 561         call Nx60US             ;wait 15ms for LCD initialisation
+  0156 27         = 562         clr a
+  0157 3499       = 563         call SFTREG             ;clear shift register
+                  = 564 
+  0159 2346       = 565         mov a,#01000110b        ;init word for LCD 1/3
+  015B A8         = 566         mov r0,a                ;back it up
+  015C 3499       = 567         call SFTREG
+  015E BF54       = 568         mov r7,#84d
+  0160 3448       = 569         call Nx60US             ;wait ~5ms
+  0162 27         = 570         clr a
+  0163 3499       = 571         call SFTREG
+                  = 572 
+  0165 F8         = 573         mov a,r0
+  0166 348F       = 574         call STDOUT             ;init word for LCD 2/3
+  0168 F8         = 575         mov a,r0
+  0169 348F       = 576         call STDOUT             ;init word for LCD 3/3
+                  = 577 
+  016B 2344       = 578         mov a,#01000100b
+  016D 348F       = 579         call STDOUT             ;set 4-bit mode 1/2
+                  = 580 
+  016F B8C1       = 581         mov r0,#LOW INITSEQ
+  0171 BC05       = 582         mov r4,#5               ;init sequence length
+  0173 95         = 583         cpl f0                  ;SENDI loop
+  0174 34A4       = 584         call ARRLOOP            ;array-based initialisation w/variable
+                  = 585                                 ;..length
+  0176 83         = 586         ret
+                  = 587 
+                  = 588 ;----------------
+                  = 589 ;Acc->LCD (SENDI - send instruction, SENDD - send data)
+                  = 590 ;----------------
+  0177 95         = 591 SENDI:  cpl f0                  ;command means f0=1, otherwise f0=0
+  0178 AB         = 592 SENDD:  mov r3,a
+  0179 53F0       = 593         anl a,#0F0h             ;higher nibble
+  017B 47         = 594         swap a
+  017C 3488       = 595         call SFTPREP            ;out to LCD
+  017E FB         = 596         mov a,r3
+  017F 530F       = 597         anl a,#0Fh              ;lower nibble
+  0181 3488       = 598         call SFTPREP            ;out to LCD
+  0183 FD         = 599         mov a,r5                ;was it call from ARRLOOP?
+  0184 5287       = 600         jb2 SENDEX              ;jump if yes
+  0186 85         = 601         clr f0                  ;if no, restore default CMD/DATA flag value
+  0187 83         = 602 SENDEX: ret
+                  = 603 
+                  = 604 ;---------------------------------
+                  = 605 ;output acc's lower nibble to LCD
+                  = 606 ;---------------------------------
+                  = 607 ;How to assign flags its values and sense? (command/data)
+                  = 608 ;in the byte to send to shift register (and to LCD):
+                  = 609 ;command send - bit 5=0
+                  = 610 ;data send - bit 5=1
+                  = 611 ;initially we're sending commands, bit 5 clear
+                  = 612 ;it's resonable to make bit 5 = flag,
+                  = 613 ;   but jumps is posible only by flag=true
+                  = 614 ;so, it's better to set flag opposite to bit 5:
+                  = 615 ;F0=1 :=command; by default flag is clear (data)
+                  = 616 
+  0188 E7         = 617 SFTPREP:rl a
+  0189 B68D       = 618         jf0 COMSEND             ;f0=1? yes - this is command sending
+                  = 619         abitst 5                ;no - set bit 5 - data sending
+  018B 4320       = 620+        orl a,#1 SHL 5
+                  = 621 COMSEND:abitst 6                ;bit 6 is necessary to shift register
+  018D 4340       = 622+        orl a,#1 SHL 6
+                  = 623                                 ;and now, in natural way, go to STDOUT...
+                  = 624 ;------------------------------------
+                  = 625 ;Out byte from Acc
+                  = 626 ;to shift register on PROG and P2.0
+                  = 627 ;(front-end) - with 1.5ms delay.
+                  = 628 ;This is maximum LCD command execution
+                  = 629 ;time.
+                  = 630 ;------------------------------------
+  018F 3499       = 631 STDOUT: call SFTREG
+  0191 BF19       = 632         mov r7,#25d
+  0193 3448       = 633         call Nx60US
+  0195 27         = 634         clr a
+  0196 3499       = 635         call SFTREG
+  0198 83         = 636         ret
+                  = 637 
+                  = 638 ;------------------------------------
+                  = 639 ;Out byte from Acc
+                  = 640 ;to shift register on PROG and P2.1
+                  = 641 ;(back-end)
+                  = 642 ;------------------------------------
+  0199 E7         = 643 SFTREG: rl a                    ;move MSB to LSB
+  019A BA08       = 644         mov r2,#8               ;amount of shifts
+  019C E7         = 645 SFTLOOP:rl a                    ;place next data bit for output to bit1 position
+  019D 3C         = 646         movd p4,a               ;out bit1 to shift register
+  019E EA9C       = 647         djnz r2,SFTLOOP
+                  = 648 IF P8748
+                  = 649         pbitst p2,1             ;force DI to 1
+                  = 650         pbitcl p2,1             ;force DI to 0 - writing to LCD controller
+                  = 651 ELSE
+  01A0 E3         = 652         movp3 a,@a              ;DI (P2.1) 0->1->0 switching - wr to LCD
+                  = 653 ENDIF
+  01A1 83         = 654         ret
+                    655 
+                    656 $INCLUDE (ARRAY.ASM)
+                  = 657 ;--------------------
+                  = 658 ;Array output to LCD or 1-Wire
+                  = 659 ;--------------------
+                  = 660 ;Before call, in R0 should be starting (base) address of array
+                  = 661 ;Default length is 8, if no, put length in R4 and call ARRLOOP
+                  = 662 ;F0 shows if command (=1) or data (=0,default) array
+                  = 663 ;uses r5 bit 0 (ROM (0)/RAM (1) reading
+                  = 664 ;uses r4 (array count)
+                  = 665 ;uses r0 (array pointer)
+                  = 666 ;iterating by r4 downwards
+                  = 667 ;on exit, we will have in r0 "final addr"+1 - this is useful
+                  = 668 
+  0008            = 669 ARRLEN  equ     8h              ;default array length
+  01A2 BC08       = 670 ARROUT: mov r4,#ARRLEN
+                  = 671 ARRLOOP:                        ;entry when ARRLEN is other (can Vary)
+                  = 672 ;now r0=st.addr
+                  = 673 ;    r4=arrlen
+                  = 674 ;and index should be in a, note that 1st index=st.addr
+  01A4 FD         = 675         mov a,r5
+  01A5 12AE       = 676         jb0 RAMRD
+                  = 677         abitst 2                ;set array call flag
+  01A7 4304       = 678+        orl a,#1 SHL 2
+  01A9 AD         = 679         mov r5,a
+  01AA F8         = 680         mov a,r0                ;ROM reading @r0
+  01AB A3         = 681         movp a,@a
+  01AC 24AF       = 682         jmp RDCOM               ;to ReaD COMmon part
+  01AE F0         = 683 RAMRD:  mov a,@r0               ;RAM reading  @r0
+  01AF 76B5       = 684 RDCOM:  jf1 WIRE                ;LCD or 1Wire output?
+  01B1 3478       = 685         call SENDD
+  01B3 24B7       = 686         jmp ARRNX               ;ARRay NeXt code
+  01B5 3441       = 687 WIRE:   call RDWR1W
+  01B7 18         = 688 ARRNX:  inc r0                  ;next index
+  01B8 ECA4       = 689         djnz r4,ARRLOOP
+  01BA 85         = 690         clr f0                  ;restore default (data) array type
+  01BB A5         = 691         clr f1                  ;restore default (LCD) output type
+                  = 692         rbitcl r5,2             ;clear array call flag
+  01BC 2D         = 693+        xch a,r5
+                  = 694+        abitcl 2
+  01BD 53FB       = 695+        anl a,#NOT(1 SHL 2)
+  01BF 2D         = 696+        xch a,r5
+  01C0 83         = 697         ret
+                  = 698 
+                  = 699 ;initialising sequence for LC display
+  01C1 28         = 700 INITSEQ:        DB      028h    ;4bit mode
+  01C2 08         = 701                 DB      008h    ;disp off
+  01C3 01         = 702                 DB      001h    ;disp clr
+  01C4 0C         = 703                 DB      00Ch    ;disp on
+  01C5 06         = 704                 DB      006h    ;incr without shift mode
+                  = 705 
+                  = 706 ;write scratchpad sequence for 1-Wire
+  01C6 CC         = 707 WRSEQ:          DB      0CCh    ;skip ROM
+  01C7 4E         = 708                 DB      04Eh    ;write scratchpad
+  01C8 3F         = 709                 DB      03Fh    ;Th
+  01C9 3F         = 710                 DB      03Fh    ;Tl
+  01CA 3F         = 711                 DB      03Fh    ;0 R1=0 R0=1 1 1111 - 10-bit thermo resolution (2 bits after dec
+                        imal point)
+                    712 
+                    713 $INCLUDE (CRC8.ASM)
+                  = 714 ; 8039 Nixie Clock (c) Tronix 2023
+                  = 715 ;file dated Feb 27, 2023
+                  = 716 ;simplified by L.Yadrennikov Jul 26,2023
+                  = 717 ;------------------------------------------------------------------------
+                  = 718 ; CRC8 Dallas
+                  = 719 ; Input : #scratch
+                  = 720 ; Output: A=0 if CRC ok
+                  = 721 ; uses A, R0, R6, R7
+                  = 722 ;------------------------------------------------------------------------
+  01CB 27         = 723 CRC8DS: clr a
+  01CC BF08       = 724         mov r7,#8               ; scratchpad len counter
+  01CE B830       = 725         mov r0,#SCRACH
+  01D0 D0         = 726 CRCNBY: xrl a,@r0
+                  = 727 
+                  = 728 ;----------one byte loop
+  01D1 BE08       = 729         mov r6,#8               ; for (i = 0; i < 8; i++)
+  01D3 97         = 730 CRCINN: clr c
+  01D4 67         = 731         rrc a
+  01D5 E6D9       = 732         jnc CRCNBI              ;jump to Next BIt if former acc.0=0 (no XOR)
+  01D7 D38C       = 733         xrl a,#08Ch             ;1000.1100 - polynomial coeffs in inverted order
+  01D9 EED3       = 734 CRCNBI: djnz r6,CRCINN          ;next bit
+                  = 735 ;----------end of one byte loop, r0:=byte-CRC
+                  = 736 
+  01DB 18         = 737         inc r0
+  01DC EFD0       = 738         djnz r7,CRCNBY          ;next byte
+                  = 739                                 ;now r0 points to received CRC
+  01DE D0         = 740         xrl a,@r0               ;compare with calculated
+  01DF 93         = 741         retr
+                    742 
+                    743 ;------------------strings for output
+  01E0 4E6F5365     744 NOSTR:  DB      'NoSensor'
+  01E4 6E736F72  
+  01E8 4572723A     745 ERRSTR: DB      'Err: '
+  01EC 20        
+                    746 
+                    747 ;degree symbol bitmap
+  01ED 0C           748 DEGCHR: DB      0Ch     ;.**..
+  01EE 12           749         DB      12h     ;*..*.
+  01EF 12           750         DB      12h     ;*..*.
+  01F0 0C           751         DB      0Ch     ;.**..
+  01F1 00           752         DB      00h     ;.....
+  01F2 00           753         DB      00h     ;.....
+  01F3 00           754         DB      00h     ;.....
+  01F4 00           755         DB      00h     ;.....
+                    756 
+                    757 ;-----------------
+                    758         END
+
+USER SYMBOLS
+ABITCL 0001    ABITST 0000    ARRLEN 0008    ARRLOO 01A4    ARRNX  01B7    ARROUT 01A2    BCDLO1 00E5    BCDLOP 00E1    
+BCDZER 00E7    BINASC 00D7    CMD2DS 0006    CNVDLY 001D    COMSEN 018D    CRC8DS 01CB    CRCDIS 0001    CRCINN 01D3    
+CRCNBI 01D9    CRCNBY 01D0    DEGCHR 01ED    DEGPRG 00C5    DELOOP 014F    DL52US 014D    DS18HI 0001    DS18LO 00FE    
+ERRCRC 00D2    ERRSTR 01E8    FRMLCD 006D    IN1WL  0102    IN1WLP 0123    INBT1W 0121    INIT1W 0100    INITLC 0152    
+INITSE 01C1    LESS99 0075    MINUS  0054    MSBCD  0021    NOFRAC 007B    NOSENS 00BD    NOSTR  01E0    NX60US 0148    
+OU1WLP 0133    OUBT1W 0131    OUSKHI 013A    OVER99 00EE    OVR199 00FC    OVRCOM 00F6    P8748  0000    PBITCL 0005    
+PBITST 0004    PRFAIL 011E    PRN23  0007    PRNTMP 0085    PRNTRM 005D    RAMRD  01AE    RBITCL 0003    RBITST 0002    
+RDCOM  01AF    RDTEMP 0022    RDWR1W 0141    SCRACH 0030    SENDD  0178    SENDEX 0187    SENDI  0177    SENLOP 0008    
+SENPRE 00B7    SFTLOO 019C    SFTPRE 0188    SFTREG 0199    SFTRM  003E    STDOUT 018F    WIRE   01B5    WRSEQ  01C6    
+
+ASSEMBLY COMPLETE,   NO ERRORS
