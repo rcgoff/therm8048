@@ -7,11 +7,11 @@
 ;and if >99 - in @r0+1 too (3-digit).
 ;If 3-digit, bit 1 @R5 set to 1
 
-;L.Yadrennikov 03,08.2023
+;L.Yadrennikov 03,08.2023,12.2026
 
 
 BINASCI:
-        clr c
+        add a,#0                 ;clear both C and Auxilary C (important!)
         rbitcl r5,1              ;clear 3-digit flag
         jz BCDZER                ;zeros are incorrectly processed by DJNZ, so, skip
 ;convert to packed BCD in Acc
